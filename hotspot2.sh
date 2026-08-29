@@ -1,0 +1,355 @@
+#!/bin/bash
+# Ubuntu Auto-Reconnecting Hotspot Script (Intel 8260NGW) - v5
+#
+# Logic:
+#   1. Check karo target WIFI_SSID se connected hain ya nahi. Agar nahi, connect karo.
+#   2. Hotspot (AP) start karo.
+#   3. Continuously monitor karo internet WiFi ka connection.
+#      - Agar beech me disconnect ho jaye: hotspot OFF karo, WiFi reconnect karo,
+#        phir hotspot wapas ON karo (fresh channel detect karke).
+#   4. Ctrl+C par sab kuch cleanly wapas normal kar do.
+#
+# v5 CHANGES (fix: hotspot connects but no internet):
+#   - rp_filter (reverse path filter) ko AP_IF aur WIFI_IF dono par relax kiya,
+#     kyunki strict rp_filter NAT'd return traffic ko silently drop karta hai.
+#     Ye is bug ka #1 common cause hai jab ufw already inactive ho.
+#   - hostapd.conf me ht_capab add kiya taaki 802.11n properly negotiate ho
+#     (pehle sirf ieee80211n=1 tha jo effectively G speeds par fallback kar
+#     sakta hai bina ht_capab ke).
+#   - INPUT chain me explicit ACCEPT rules add kiye AP_IF ke DHCP(67/68) aur
+#     DNS(53) traffic ke liye, taaki koi custom default-DROP INPUT policy
+#     (ufw ke alawa bhi) DHCP/DNS ko block na kare.
+#   - stop_ap_stack() me rp_filter settings bhi cleanup kiye.
+
+set -u   # undefined variable use hote hi turant pakdo (set -e nahi, kyunki loop me
+         # commands fail hona normal hai aur unhe handle karna hai, exit nahi)
+
+# =========================== CONFIG ===========================
+WIFI_IF="wlp1s0"              # internet wala interface
+AP_IF="wlp1s0_ap"             # virtual AP interface
+
+WIFI_SSID="Airtel_anmo_1001"      # <-- APNA GHAR/OFFICE WIFI KA SSID YAHAN DAALO
+WIFI_PASSWORD="Air17345"  # <-- uska password. Open network ho to "" (khaali) rakho
+
+HOTSPOT_SSID="God_frequency"
+HOTSPOT_PASS="4255San@#!"
+
+AP_IP="192.168.50.1"
+DHCP_RANGE="192.168.50.10,192.168.50.50,12h"
+
+CHECK_INTERVAL=30              # kitne second baad connection check kare (monitor loop)
+CONNECT_RETRY_WAIT=30          # WiFi reconnect fail hone par kitna wait kare retry se pehle
+MAX_CONNECT_RETRIES=0         # 0 = infinite retries jab tak connect na ho jaye
+# ================================================================
+
+HOSTAPD_PID_FILE="/run/hotspot_hostapd.pid"
+DNSMASQ_PID=""
+DNSMASQ_SERVICE_WAS_ACTIVE=false
+AP_STACK_UP=false
+
+# ---- Root check ----
+if [ "$EUID" -ne 0 ]; then
+  echo "Ise sudo/root se chalao: sudo bash hotspot.sh"
+  exit 1
+fi
+
+log() { echo "[$(date '+%H:%M:%S')] $*"; }
+
+# =========================== DEPENDENCIES ===========================
+REQUIRED_PKGS=(hostapd dnsmasq iptables iw network-manager)
+MISSING_PKGS=()
+for pkg in "${REQUIRED_PKGS[@]}"; do
+  dpkg -s "$pkg" >/dev/null 2>&1 || MISSING_PKGS+=("$pkg")
+done
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+  log "Installing missing packages: ${MISSING_PKGS[*]}"
+  apt update -qq
+  apt install -y "${MISSING_PKGS[@]}" >/dev/null
+else
+  log "Saari dependencies pehle se installed hain, apt skip kar rahe hain."
+fi
+
+if systemctl is-active --quiet dnsmasq 2>/dev/null; then
+  DNSMASQ_SERVICE_WAS_ACTIVE=true
+fi
+systemctl stop dnsmasq 2>/dev/null || true
+
+# WiFi power-save hamesha ke liye disable karo (delayed-disconnect bug ka fix)
+mkdir -p /etc/NetworkManager/conf.d
+cat > /etc/NetworkManager/conf.d/wifi-powersave-off.conf <<EOF
+[connection]
+wifi.powersave = 2
+EOF
+
+# ---- NetworkManager ko AP_IF se door rakho (STA interface ko manage karne do) ----
+cat > /etc/NetworkManager/conf.d/99-unmanaged-ap.conf <<EOF
+[keyfile]
+unmanaged-devices=interface-name:$AP_IF
+EOF
+nmcli general reload 2>/dev/null || systemctl reload NetworkManager 2>/dev/null || true
+sleep 1
+
+# =========================== WIFI (STA) FUNCTIONS ===========================
+get_current_ssid() {
+  iw dev "$WIFI_IF" link 2>/dev/null | awk -F': ' '/SSID:/{print $2}'
+}
+
+is_connected_to_target() {
+  [ "$(get_current_ssid)" = "$WIFI_SSID" ]
+}
+
+connect_to_wifi() {
+  local tries=0
+  local out
+  log "Connecting to WiFi: $WIFI_SSID ..."
+
+  # Purana saved connection profile isi naam ka hata do - agar usme stale/galat
+  # password saved hai to naya connect attempt usi se silently fail hota hai.
+  nmcli -t -f NAME connection show | grep -Fxq "$WIFI_SSID" && \
+    nmcli connection delete "$WIFI_SSID" >/dev/null 2>&1 || true
+
+  nmcli device wifi rescan ifname "$WIFI_IF" >/dev/null 2>&1 || true
+  sleep 2
+  while true; do
+    if [ -n "$WIFI_PASSWORD" ]; then
+      out=$(nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASSWORD" ifname "$WIFI_IF" 2>&1) && break
+    else
+      out=$(nmcli device wifi connect "$WIFI_SSID" ifname "$WIFI_IF" 2>&1) && break
+    fi
+    tries=$((tries + 1))
+    if [ "$MAX_CONNECT_RETRIES" -gt 0 ] && [ "$tries" -ge "$MAX_CONNECT_RETRIES" ]; then
+      log "ERROR: $WIFI_SSID se $MAX_CONNECT_RETRIES tries ke baad bhi connect nahi ho paya. Last error: $out"
+      return 1
+    fi
+    log "  Connect fail (try $tries): $out"
+    log "  $CONNECT_RETRY_WAIT sec me retry..."
+    sleep "$CONNECT_RETRY_WAIT"
+    nmcli device wifi rescan ifname "$WIFI_IF" >/dev/null 2>&1 || true
+  done
+  log "Connected to $WIFI_SSID."
+  return 0
+}
+
+ensure_connected() {
+  if is_connected_to_target; then
+    log "Already connected to $WIFI_SSID."
+  else
+    connect_to_wifi
+  fi
+}
+
+# =========================== AP (HOTSPOT) FUNCTIONS ===========================
+detect_channel() {
+  local freq
+  freq=$(iw dev "$WIFI_IF" link 2>/dev/null | awk '/freq:/{print $2; exit}')
+  freq="${freq%%.*}"
+
+  if [ -z "$freq" ]; then
+    log "WARNING: $WIFI_IF connected nahi mil raha, default channel 6 (2.4GHz) use kar rahe hain."
+    HOSTAPD_HWMODE="g"
+    HOSTAPD_CHANNEL=6
+    return
+  fi
+
+  if [ "$freq" -ge 2412 ] && [ "$freq" -le 2484 ]; then
+    HOSTAPD_HWMODE="g"
+    if [ "$freq" -eq 2484 ]; then
+      HOSTAPD_CHANNEL=14
+    else
+      HOSTAPD_CHANNEL=$(( (freq - 2407) / 5 ))
+    fi
+  elif [ "$freq" -ge 5160 ] && [ "$freq" -le 5885 ]; then
+    HOSTAPD_HWMODE="a"
+    HOSTAPD_CHANNEL=$(( (freq - 5000) / 5 ))
+  else
+    log "WARNING: Frequency $freq MHz pehchani nahi gayi, default channel 6 use kar rahe hain."
+    HOSTAPD_HWMODE="g"
+    HOSTAPD_CHANNEL=6
+  fi
+  log "STA channel detect hua: $HOSTAPD_CHANNEL ($freq MHz, hw_mode=$HOSTAPD_HWMODE) -> AP isi par banega."
+}
+
+get_country() {
+  COUNTRY=$(iw reg get 2>/dev/null | awk '/^country/{print $2; exit}' | tr -d ':')
+  if [ -z "$COUNTRY" ] || [ "$COUNTRY" = "00" ]; then
+    COUNTRY="IN"
+  fi
+}
+
+start_ap_stack() {
+  detect_channel
+  get_country
+
+  # Purani AP interface (agar kisi wajah se reh gayi ho) hata do
+  iw dev "$AP_IF" del 2>/dev/null || true
+
+  if ! iw dev "$WIFI_IF" interface add "$AP_IF" type __ap; then
+    log "ERROR: AP interface banane me fail. Retry hoga agle cycle me."
+    return 1
+  fi
+  ip addr add "$AP_IP/24" dev "$AP_IF" 2>/dev/null || true
+  ip link set "$AP_IF" up
+
+  for i in $(seq 1 20); do
+    ip link show "$AP_IF" | grep -q "state UP" && ip addr show "$AP_IF" | grep -q "$AP_IP" && break
+    sleep 0.5
+  done
+
+  # hw_mode "g" ke liye ht_capab me 40MHz mat rakho (2.4GHz par interference
+  # zyada hota hai), "a" (5GHz) ke liye 40MHz theek hai.
+  if [ "$HOSTAPD_HWMODE" = "a" ]; then
+    HT_CAPAB="[HT40+][SHORT-GI-20][SHORT-GI-40][DSSS_CCK-40]"
+  else
+    HT_CAPAB="[SHORT-GI-20][DSSS_CCK-40]"
+  fi
+
+  cat > /etc/hostapd/hostapd.conf <<EOF
+interface=$AP_IF
+driver=nl80211
+ssid=$HOTSPOT_SSID
+country_code=$COUNTRY
+ieee80211d=1
+hw_mode=$HOSTAPD_HWMODE
+channel=$HOSTAPD_CHANNEL
+wmm_enabled=1
+ieee80211n=1
+ht_capab=$HT_CAPAB
+auth_algs=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$HOTSPOT_PASS
+# Single-radio AP+STA sharing ke liye tuning: beacon_int default (100) se
+# badhaya hai taaki AP kam frequently "chatty" ho aur radio ko STA (internet)
+# link maintain karne ke liye zyada airtime mile - 2+ clients connect hone par
+# ye difference zyada matter karta hai. dtim_period bhi 1 rakha hai taaki
+# clients turant packets receive karein, latency na badhe.
+beacon_int=200
+dtim_period=1
+# Idle/stale clients ko jaldi drop karo taaki wo radio ka time waste na karein
+ap_max_inactivity=60
+EOF
+
+  # ---- IP forwarding + NAT (internet fix) ----
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+  # rp_filter fix: strict reverse-path filtering NAT'd return traffic ko
+  # silently drop kar deta hai kyunki AP client ka traffic wlp1s0 se bahar
+  # jaata hai aur uska path AP_IF wale route se "asymmetric" dikhta hai.
+  # Isi wajah se hotspot connect ho jaata hai (DHCP kaam karta hai) lekin
+  # internet nahi chalta. rp_filter=2 (loose) ya 0 (off) dono chalega,
+  # loose zyada safe hai to wahi use kar rahe hain.
+  sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
+  sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null
+  sysctl -w "net.ipv4.conf.${AP_IF}.rp_filter=0" >/dev/null 2>&1 || true
+  sysctl -w "net.ipv4.conf.${WIFI_IF}.rp_filter=0" >/dev/null 2>&1 || true
+
+  iptables -t nat -C POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING -o "$WIFI_IF" -j MASQUERADE
+  iptables -C FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT
+  iptables -C FORWARD -i "$WIFI_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "$WIFI_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT
+  iptables -P FORWARD ACCEPT
+
+  # Kisi custom firewall setup (ufw ke alawa) me agar INPUT default-DROP ho,
+  # to DHCP/DNS requests AP clients se blocked ho sakti hain - explicit
+  # ACCEPT taaki hotspot "connect ho jata hai but no internet" na ho.
+  iptables -C INPUT -i "$AP_IF" -p udp --dport 67:68 -j ACCEPT 2>/dev/null || \
+    iptables -A INPUT -i "$AP_IF" -p udp --dport 67:68 -j ACCEPT
+  iptables -C INPUT -i "$AP_IF" -p udp --dport 53 -j ACCEPT 2>/dev/null || \
+    iptables -A INPUT -i "$AP_IF" -p udp --dport 53 -j ACCEPT
+  iptables -C INPUT -i "$AP_IF" -p tcp --dport 53 -j ACCEPT 2>/dev/null || \
+    iptables -A INPUT -i "$AP_IF" -p tcp --dport 53 -j ACCEPT
+
+  rm -f "$HOSTAPD_PID_FILE"
+  hostapd -B -P "$HOSTAPD_PID_FILE" /etc/hostapd/hostapd.conf >/tmp/hostapd_out.log 2>&1
+  sleep 2
+
+  if [ ! -f "$HOSTAPD_PID_FILE" ] || ! kill -0 "$(cat "$HOSTAPD_PID_FILE")" 2>/dev/null; then
+    log "ERROR: hostapd start nahi hua. Log:"
+    cat /tmp/hostapd_out.log 2>/dev/null
+    iw dev "$AP_IF" del 2>/dev/null || true
+    return 1
+  fi
+
+  dnsmasq --interface="$AP_IF" --bind-interfaces \
+    --dhcp-range="$DHCP_RANGE" \
+    --dhcp-option=6,8.8.8.8,1.1.1.1 \
+    --server=8.8.8.8 --server=1.1.1.1 \
+    --pid-file=/run/hotspot_dnsmasq.pid &
+  DNSMASQ_PID=$!
+
+  AP_STACK_UP=true
+  log "Hotspot ON: SSID=$HOTSPOT_SSID (channel $HOSTAPD_CHANNEL, $HOSTAPD_HWMODE band)"
+  return 0
+}
+
+stop_ap_stack() {
+  if [ "$AP_STACK_UP" = false ]; then
+    return
+  fi
+  log "Hotspot OFF kar rahe hain..."
+  [ -n "$DNSMASQ_PID" ] && kill "$DNSMASQ_PID" 2>/dev/null || true
+  pkill -f "dnsmasq.*$AP_IF" 2>/dev/null || true
+  if [ -f "$HOSTAPD_PID_FILE" ]; then
+    kill "$(cat "$HOSTAPD_PID_FILE")" 2>/dev/null || true
+    rm -f "$HOSTAPD_PID_FILE"
+  fi
+  iptables -t nat -D POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || true
+  iptables -D FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null || true
+  iptables -D FORWARD -i "$WIFI_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+  iptables -D INPUT -i "$AP_IF" -p udp --dport 67:68 -j ACCEPT 2>/dev/null || true
+  iptables -D INPUT -i "$AP_IF" -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+  iptables -D INPUT -i "$AP_IF" -p tcp --dport 53 -j ACCEPT 2>/dev/null || true
+  sysctl -w "net.ipv4.conf.${AP_IF}.rp_filter=1" >/dev/null 2>&1 || true
+  ip link set "$AP_IF" down 2>/dev/null || true
+  iw dev "$AP_IF" del 2>/dev/null || true
+  AP_STACK_UP=false
+}
+
+# =========================== FINAL CLEANUP (Ctrl+C / exit) ===========================
+final_cleanup() {
+  echo ""
+  log "Exiting... final cleanup shuru."
+  stop_ap_stack
+  rm -f /etc/NetworkManager/conf.d/99-unmanaged-ap.conf
+  nmcli general reload 2>/dev/null || systemctl reload NetworkManager 2>/dev/null || true
+  if [ "$DNSMASQ_SERVICE_WAS_ACTIVE" = true ]; then
+    systemctl start dnsmasq 2>/dev/null || true
+  fi
+  log "Cleanup done. Internet WiFi untouched."
+  exit 0
+}
+trap final_cleanup INT TERM
+
+# =========================== MAIN ===========================
+log "Card AP+STA concurrent mode support check kar rahe hain..."
+PHY=$(iw dev "$WIFI_IF" info | awk '/wiphy/{print $2}')
+if ! iw phy "phy$PHY" info | grep -A5 "valid interface combinations" | grep -qi "AP"; then
+  log "WARNING: Ye card shayad AP + managed mode ek saath support nahi karta."
+fi
+
+ensure_connected
+start_ap_stack || log "Pehli koshish me hotspot start nahi hua, monitor loop retry karega."
+
+log "Monitoring shuru: har $CHECK_INTERVAL sec me WiFi check hoga. Ctrl+C se poora band karo."
+
+while true; do
+  sleep "$CHECK_INTERVAL"
+
+  if ! is_connected_to_target; then
+    log "WiFi disconnect ho gaya ($WIFI_SSID se) ya AP down hai. Recovery shuru..."
+    stop_ap_stack
+    ensure_connected
+    start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
+    continue
+  fi
+
+  # WiFi connected hai lekin hostapd kisi wajah se mar gaya ho, to bhi restart karo
+  if [ "$AP_STACK_UP" = false ] || [ ! -f "$HOSTAPD_PID_FILE" ] || ! kill -0 "$(cat "$HOSTAPD_PID_FILE" 2>/dev/null)" 2>/dev/null; then
+    log "Hotspot process down mil raha hai, restart kar rahe hain..."
+    stop_ap_stack
+    start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
+  fi
+done
