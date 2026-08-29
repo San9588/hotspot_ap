@@ -101,39 +101,72 @@ is_connected_to_target() {
 connect_to_wifi() {
   local tries=0
   local out
-  log "Connecting to WiFi: $WIFI_SSID ..."
+  local rc
+  local verify_i
+  log "Connecting to WiFi: $WIFI_SSID (interface=$WIFI_IF) ..."
 
   # Purana saved connection profile isi naam ka hata do - agar usme stale/galat
   # password saved hai to naya connect attempt usi se silently fail hota hai.
-  nmcli -t -f NAME connection show | grep -Fxq "$WIFI_SSID" && \
-    nmcli connection delete "$WIFI_SSID" >/dev/null 2>&1 || true
+  if nmcli -t -f NAME connection show | grep -Fxq "$WIFI_SSID"; then
+    log "  Purana saved profile '$WIFI_SSID' mila, delete kar rahe hain..."
+    nmcli connection delete "$WIFI_SSID" >/dev/null 2>&1 \
+      && log "  Purana profile delete ho gaya." \
+      || log "  WARNING: purana profile delete nahi ho paya (ignore kar rahe hain)."
+  else
+    log "  Koi purana saved profile nahi mila."
+  fi
 
-  nmcli device wifi rescan ifname "$WIFI_IF" >/dev/null 2>&1 || true
+  log "  Rescanning $WIFI_IF..."
+  nmcli device wifi rescan ifname "$WIFI_IF" >/dev/null 2>&1 || \
+    log "  WARNING: rescan fail/rate-limited (aksar normal hota hai, cached list se try karenge)."
   sleep 2
+
   while true; do
-    if [ -n "$WIFI_PASSWORD" ]; then
-      out=$(nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASSWORD" ifname "$WIFI_IF" 2>&1) && break
-    else
-      out=$(nmcli device wifi connect "$WIFI_SSID" ifname "$WIFI_IF" 2>&1) && break
-    fi
     tries=$((tries + 1))
+    log "  Connect attempt #$tries shuru..."
+    if [ -n "$WIFI_PASSWORD" ]; then
+      out=$(nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASSWORD" ifname "$WIFI_IF" 2>&1)
+    else
+      out=$(nmcli device wifi connect "$WIFI_SSID" ifname "$WIFI_IF" 2>&1)
+    fi
+    rc=$?
+    log "  nmcli output (rc=$rc): $out"
+
+    if [ "$rc" -eq 0 ]; then
+      # BUG FIX: nmcli kabhi-kabhi rc=0 (success) de deta hai lekin actual L2
+      # association abhi complete nahi hota (ya turant baad drop ho jata hai) -
+      # isi wajah se "kabhi connect hota hai, kabhi nahi" wala symptom aata tha.
+      # Ab blind trust karne ke bajaye iw se khud verify kar rahe hain.
+      log "  nmcli success bola, ab iw se actual SSID association verify kar rahe hain..."
+      for verify_i in $(seq 1 10); do
+        if is_connected_to_target; then
+          log "Connected to $WIFI_SSID (verified via iw)."
+          return 0
+        fi
+        sleep 0.5
+      done
+      log "  WARNING: nmcli success bola lekin iw se verify FAIL hua (abhi ka SSID: '$(get_current_ssid)'). Retry karenge."
+    fi
+
     if [ "$MAX_CONNECT_RETRIES" -gt 0 ] && [ "$tries" -ge "$MAX_CONNECT_RETRIES" ]; then
       log "ERROR: $WIFI_SSID se $MAX_CONNECT_RETRIES tries ke baad bhi connect nahi ho paya. Last error: $out"
       return 1
     fi
-    log "  Connect fail (try $tries): $out"
-    log "  $CONNECT_RETRY_WAIT sec me retry..."
+    log "  Connect fail (try $tries). $CONNECT_RETRY_WAIT sec me retry..."
     sleep "$CONNECT_RETRY_WAIT"
-    nmcli device wifi rescan ifname "$WIFI_IF" >/dev/null 2>&1 || true
+    log "  Rescanning $WIFI_IF (retry se pehle)..."
+    nmcli device wifi rescan ifname "$WIFI_IF" >/dev/null 2>&1 || \
+      log "  WARNING: rescan fail/rate-limited hua."
   done
-  log "Connected to $WIFI_SSID."
-  return 0
 }
 
 ensure_connected() {
+  local cur
+  cur=$(get_current_ssid)
   if is_connected_to_target; then
     log "Already connected to $WIFI_SSID."
   else
+    log "Target SSID '$WIFI_SSID' se connected nahi (abhi ka SSID: '${cur:-<none>}'). Reconnect try karenge."
     connect_to_wifi
   fi
 }
@@ -339,10 +372,17 @@ while true; do
   sleep "$CHECK_INTERVAL"
 
   if ! is_connected_to_target; then
-    log "WiFi disconnect ho gaya ($WIFI_SSID se) ya AP down hai. Recovery shuru..."
+    log "WiFi disconnect ho gaya ($WIFI_SSID se) ya AP down hai (abhi ka SSID: '$(get_current_ssid)'). Recovery shuru..."
     stop_ap_stack
+    # BUG FIX: AP interface (wlp1s0_ap) teardown ke turant baad radio abhi
+    # AP->managed mode transition me hota hai - isi turant reconnect attempt
+    # kabhi-kabhi silently fail ho jata tha (scan empty / connect timeout).
+    # Thoda settle time dene se ye "kabhi hota hai kabhi nahi" wala issue fix hota hai.
+    log "  Radio ko settle hone ka time (3s) de rahe hain..."
+    sleep 3
     ensure_connected
     start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
+    log "Recovery cycle complete -> WiFi: $(is_connected_to_target && echo OK || echo FAIL) (SSID: $(get_current_ssid)), AP_STACK_UP=$AP_STACK_UP"
     continue
   fi
 
@@ -351,5 +391,7 @@ while true; do
     log "Hotspot process down mil raha hai, restart kar rahe hain..."
     stop_ap_stack
     start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
+  else
+    log "Heartbeat OK: WiFi='$WIFI_SSID' connected, hostapd alive (pid $(cat "$HOSTAPD_PID_FILE" 2>/dev/null))."
   fi
 done
