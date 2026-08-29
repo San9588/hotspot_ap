@@ -252,6 +252,16 @@ wpa=2
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 wpa_passphrase=$HOTSPOT_PASS
+# Multi-client tuning (2.4GHz): 1/2/5.5/11 Mbps legacy rates band kiye -
+# ye purane 802.11b rates har management/broadcast frame ka airtime badhate
+# hain, jo 2+ clients hone par sabki effective speed ko drag down karta hai.
+# Ab sirf 6-54 Mbps (802.11g/n) rates allowed hain -> kam airtime, zyada
+# clients better se accommodate hote hain bina kisi ek ki speed ghatye.
+supported_rates=60 90 120 180 240 360 480 540
+basic_rates=60 120 240
+# Max ek saath kitne clients AP se jud sakte hain - safety cap taaki koi
+# extra/unexpected device slot na le aur shared airtime na khaye.
+max_num_sta=6
 # Single-radio AP+STA sharing ke liye tuning: beacon_int default (100) se
 # badhaya hai taaki AP kam frequently "chatty" ho aur radio ko STA (internet)
 # link maintain karne ke liye zyada airtime mile - 2+ clients connect hone par
