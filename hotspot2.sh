@@ -47,6 +47,8 @@ NF_CONNTRACK_MAX=131072         # NAT connection-tracking table size (default ke
                                  # chalta rehta hai par naye connections track nahi ho pate aur speed girti hai)
 IWLWIFI_AUTO_RECOVER=true       # iwlwifi driver ki known "queue stuck" bug detect hone par khud driver
                                  # reload karke fix kare (poore system reboot jaisa effect, bina reboot ke)
+CONNECT_FAIL_RELOAD_THRESHOLD=1 # itni fail ke baad hi driver module reload try karo (1 = pehli fail par turant,
+                                 # time waste nahi hoga retry-retry karne me agar driver/NM state hi stuck hai)
 # ================================================================
 
 HOSTAPD_PID_FILE="/run/hotspot_hostapd.pid"
@@ -163,6 +165,20 @@ connect_to_wifi() {
       log "ERROR: $WIFI_SSID se $MAX_CONNECT_RETRIES tries ke baad bhi connect nahi ho paya. Last error: $out"
       return 1
     fi
+
+    # BUG FIX: kabhi-kabhi failure sirf "retry se fix ho jayegi" wali nahi
+    # hoti - driver/NetworkManager ka state hi stuck ho jaata hai (jaise
+    # "802-11-wireless-security.key-mgmt: property is missing" wali error,
+    # jo scan/password issue nahi balki iwlwifi/NM desync hai). Aisi baar
+    # sirf module reload hi fix karta hai (manually verify kiya gaya) - to
+    # pehli fail par hi try karo, time waste karne ke bajaye multiple retries
+    # me (agar plain scan/timing issue hoga to reload harm nahi karega,
+    # bas thoda extra ~7-8 sec lagega usme).
+    if [ "$IWLWIFI_AUTO_RECOVER" = true ] && [ $((tries % CONNECT_FAIL_RELOAD_THRESHOLD)) -eq 0 ]; then
+      log "  Connect fail hua (try $tries) - turant driver module reload try kar rahe hain..."
+      reload_iwlwifi_module
+    fi
+
     log "  Connect fail (try $tries). $CONNECT_RETRY_WAIT sec me retry..."
     sleep "$CONNECT_RETRY_WAIT"
     log "  Rescanning $WIFI_IF (retry se pehle)..."
@@ -280,8 +296,13 @@ max_num_sta=6
 # clients turant packets receive karein, latency na badhe.
 beacon_int=200
 dtim_period=1
-# Idle/stale clients ko jaldi drop karo taaki wo radio ka time waste na karein
-ap_max_inactivity=60
+# Idle/stale clients ko drop karo taaki wo radio ka time waste na karein -
+# lekin bahut kam mat rakho: MIUI (Redmi/Xiaomi) jaise phones screen-off hote
+# hi WiFi radio ko deep power-save me daal dete hain aur turant inactivity-poll
+# ka reply nahi de paate - bahut chhota timeout unhe galat tarah se "inactive"
+# maan ke drop kar deta hai, jisse woh station-list se momentarily gayab ho
+# jaate hain (connected to rehte hain, bas radio-level re-associate hota hai).
+ap_max_inactivity=300
 EOF
 
   # ---- IP forwarding + NAT (internet fix) ----
@@ -436,12 +457,11 @@ log_conntrack_usage() {
   fi
 }
 
-# ---- iwlwifi driver ka fresh reload (poore system reboot jaisa effect, bina
-# reboot ke) - jab "queue stuck" jaisi known firmware/driver bug detect ho ----
-reset_wifi_driver() {
-  log "iwlwifi driver reload shuru kar rahe hain (fix ke liye, jaise reboot karta)..."
-  stop_ap_stack
-  nmcli device disconnect "$WIFI_IF" >/dev/null 2>&1 || true
+# ---- Sirf iwlwifi kernel module unload+reload (koi AP/connect logic nahi) -
+# ye reusable hai: dmesg-triggered crash recovery aur repeated connect-fail
+# fallback dono isi ko call karte hain, taaki duplicate code na ho. ----
+reload_iwlwifi_module() {
+  log "  iwlwifi kernel module reload kar rahe hain..."
   ip link set "$WIFI_IF" down 2>/dev/null || true
   modprobe -r iwlmvm 2>/dev/null || true
   if ! modprobe -r iwlwifi 2>/dev/null; then
@@ -452,6 +472,15 @@ reset_wifi_driver() {
   sleep 3
   ip link set "$WIFI_IF" up 2>/dev/null || true
   sleep 2
+}
+
+# ---- iwlwifi driver ka fresh reload (poore system reboot jaisa effect, bina
+# reboot ke) - jab "queue stuck" jaisi known firmware/driver bug detect ho ----
+reset_wifi_driver() {
+  log "iwlwifi driver reload shuru kar rahe hain (fix ke liye, jaise reboot karta)..."
+  stop_ap_stack
+  nmcli device disconnect "$WIFI_IF" >/dev/null 2>&1 || true
+  reload_iwlwifi_module
   ensure_connected
   start_ap_stack || log "Hotspot restart fail hua driver reload ke baad, agle cycle me retry hoga."
   log "Driver reload/recovery cycle complete."
