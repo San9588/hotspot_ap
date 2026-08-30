@@ -45,6 +45,8 @@ DNSMASQ_LEASE_FILE="/var/lib/misc/hotspot-dnsmasq.leases"   # AP clients ke IP/h
 NF_CONNTRACK_MAX=131072         # NAT connection-tracking table size (default kernel value ~32k-65k hota hai
                                  # jo 3+ active devices ke saath bhar jaata hai -> tab tak sab connected/net
                                  # chalta rehta hai par naye connections track nahi ho pate aur speed girti hai)
+IWLWIFI_AUTO_RECOVER=true       # iwlwifi driver ki known "queue stuck" bug detect hone par khud driver
+                                 # reload karke fix kare (poore system reboot jaisa effect, bina reboot ke)
 # ================================================================
 
 HOSTAPD_PID_FILE="/run/hotspot_hostapd.pid"
@@ -54,6 +56,7 @@ AP_STACK_UP=false
 HEARTBEAT_CYCLES=$(( (HEARTBEAT_INTERVAL + CHECK_INTERVAL - 1) / CHECK_INTERVAL ))   # round up
 [ "$HEARTBEAT_CYCLES" -lt 1 ] && HEARTBEAT_CYCLES=1
 CYCLES_SINCE_HEARTBEAT=0
+LAST_DMESG_LINE_COUNT=0   # monitor loop shuru hone se pehle set hoga (purane/pichle-boot ke stuck logs par false-trigger na ho)
 
 # ---- Root check ----
 if [ "$EUID" -ne 0 ]; then
@@ -433,6 +436,49 @@ log_conntrack_usage() {
   fi
 }
 
+# ---- iwlwifi driver ka fresh reload (poore system reboot jaisa effect, bina
+# reboot ke) - jab "queue stuck" jaisi known firmware/driver bug detect ho ----
+reset_wifi_driver() {
+  log "iwlwifi driver reload shuru kar rahe hain (fix ke liye, jaise reboot karta)..."
+  stop_ap_stack
+  nmcli device disconnect "$WIFI_IF" >/dev/null 2>&1 || true
+  ip link set "$WIFI_IF" down 2>/dev/null || true
+  modprobe -r iwlmvm 2>/dev/null || true
+  if ! modprobe -r iwlwifi 2>/dev/null; then
+    log "  WARNING: iwlwifi module unload fail hua (busy ho sakta hai), aage bhi try karenge."
+  fi
+  sleep 2
+  modprobe iwlwifi 2>/dev/null || log "  WARNING: iwlwifi module reload fail hua."
+  sleep 3
+  ip link set "$WIFI_IF" up 2>/dev/null || true
+  sleep 2
+  ensure_connected
+  start_ap_stack || log "Hotspot restart fail hua driver reload ke baad, agle cycle me retry hoga."
+  log "Driver reload/recovery cycle complete."
+  CYCLES_SINCE_HEARTBEAT=0
+}
+
+# ---- Cheap check: kernel log me naya iwlwifi stuck-queue/firmware-crash error
+# aaya ya nahi (sirf naye lines parse karte hain, poora dmesg buffer nahi -
+# isliye CPU load negligible rehta hai). dmesg in-memory hai, koi disk I/O nahi. ----
+check_iwlwifi_stuck() {
+  [ "$IWLWIFI_AUTO_RECOVER" = true ] || return
+  local total_lines new_lines
+  total_lines=$(dmesg 2>/dev/null | wc -l)
+  [ -z "$total_lines" ] && return
+  if [ "$total_lines" -gt "$LAST_DMESG_LINE_COUNT" ]; then
+    new_lines=$(dmesg 2>/dev/null | tail -n +"$((LAST_DMESG_LINE_COUNT + 1))")
+    LAST_DMESG_LINE_COUNT=$total_lines
+    if grep -qiE "iwlwifi.*(stuck|microcode SW error|catastrophic)" <<< "$new_lines"; then
+      log "iwlwifi CRITICAL: kernel log me driver error mili -"
+      grep -iE "iwlwifi.*(stuck|microcode SW error|catastrophic)" <<< "$new_lines" | while IFS= read -r l; do log "  $l"; done
+      reset_wifi_driver
+    fi
+  else
+    LAST_DMESG_LINE_COUNT=$total_lines   # ring buffer wrap/reset ho gaya, resync karo
+  fi
+}
+
 # =========================== FINAL CLEANUP (Ctrl+C / exit) ===========================
 final_cleanup() {
   echo ""
@@ -458,10 +504,13 @@ fi
 ensure_connected
 start_ap_stack || log "Pehli koshish me hotspot start nahi hua, monitor loop retry karega."
 
+LAST_DMESG_LINE_COUNT=$(dmesg 2>/dev/null | wc -l)   # baseline - sirf ab se aage ki errors count hongi
 log "Monitoring shuru: har $CHECK_INTERVAL sec me WiFi check hoga. Ctrl+C se poora band karo."
 
 while true; do
   sleep "$CHECK_INTERVAL"
+
+  check_iwlwifi_stuck   # cheap: sirf naye dmesg lines check karta hai, driver bug ke liye
 
   if ! is_connected_to_target; then
     log "WiFi disconnect ho gaya ($WIFI_SSID se) ya AP down hai (abhi ka SSID: '$(get_current_ssid)'). Recovery shuru..."
