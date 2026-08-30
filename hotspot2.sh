@@ -59,6 +59,7 @@ HEARTBEAT_CYCLES=$(( (HEARTBEAT_INTERVAL + CHECK_INTERVAL - 1) / CHECK_INTERVAL 
 [ "$HEARTBEAT_CYCLES" -lt 1 ] && HEARTBEAT_CYCLES=1
 CYCLES_SINCE_HEARTBEAT=0
 LAST_DMESG_LINE_COUNT=0   # monitor loop shuru hone se pehle set hoga (purane/pichle-boot ke stuck logs par false-trigger na ho)
+PREV_CLIENT_MACS=""       # real-time connect/disconnect diff ke liye - pichle cycle ke connected MACs
 
 # ---- Root check ----
 if [ "$EUID" -ne 0 ]; then
@@ -401,6 +402,7 @@ stop_ap_stack() {
   ip link set "$AP_IF" down 2>/dev/null || true
   iw dev "$AP_IF" del 2>/dev/null || true
   AP_STACK_UP=false
+  PREV_CLIENT_MACS=""   # AP restart ho raha hai to purana baseline invalid hai, agla cycle fresh se shuru karega
 }
 
 # ---- Connected clients ka count + naam/IP log karo ----
@@ -436,6 +438,49 @@ log_connected_clients() {
     done <<< "$macs"
   fi
   log "Connected clients: $count${details:+ -> $details}"
+}
+
+# ---- Real-time connect/disconnect log ----
+# Har monitor cycle ($CHECK_INTERVAL, 30s) me current station list ko pichle
+# cycle se compare karke sirf CHANGES log karta hai (naya join / disconnect) -
+# isse exact TIMESTAMP milta hai kis device ke connect/disconnect hone ka,
+# taaki agar dubara slowdown ho to us waqt kaunsa device judaa/hataa tha ye
+# turant correlate kiya ja sake. Ye heartbeat (3 min) se independent hai.
+# Cost: sirf ek 'iw station dump' call per cycle - local/lightweight, no disk I/O.
+check_client_changes() {
+  [ "$AP_STACK_UP" = true ] || return
+  local current_macs mac ip hostname line
+  current_macs=$(iw dev "$AP_IF" station dump 2>/dev/null | awk '/^Station/{print $2}')
+
+  if [ -n "$current_macs" ]; then
+    while IFS= read -r mac; do
+      [ -z "$mac" ] && continue
+      if ! grep -qF "$mac" <<< "$PREV_CLIENT_MACS"; then
+        ip="?"
+        hostname="?"
+        if [ -f "$DNSMASQ_LEASE_FILE" ]; then
+          line=$(grep -i "$mac" "$DNSMASQ_LEASE_FILE" 2>/dev/null | tail -n1)
+          if [ -n "$line" ]; then
+            ip=$(awk '{print $3}' <<< "$line")
+            hostname=$(awk '{print $4}' <<< "$line")
+            [ -z "$hostname" ] && hostname="?"
+          fi
+        fi
+        log "Client CONNECTED: $mac (hostname: ${hostname}, ip: ${ip})"
+      fi
+    done <<< "$current_macs"
+  fi
+
+  if [ -n "$PREV_CLIENT_MACS" ]; then
+    while IFS= read -r mac; do
+      [ -z "$mac" ] && continue
+      if ! grep -qF "$mac" <<< "$current_macs"; then
+        log "Client DISCONNECTED: $mac"
+      fi
+    done <<< "$PREV_CLIENT_MACS"
+  fi
+
+  PREV_CLIENT_MACS="$current_macs"
 }
 
 # ---- Conntrack table usage log karo ----
@@ -540,6 +585,7 @@ while true; do
   sleep "$CHECK_INTERVAL"
 
   check_iwlwifi_stuck   # cheap: sirf naye dmesg lines check karta hai, driver bug ke liye
+  check_client_changes  # cheap: real-time connect/disconnect log (heartbeat ka wait nahi karta)
 
   if ! is_connected_to_target; then
     log "WiFi disconnect ho gaya ($WIFI_SSID se) ya AP down hai (abhi ka SSID: '$(get_current_ssid)'). Recovery shuru..."
