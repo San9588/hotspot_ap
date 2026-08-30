@@ -507,11 +507,33 @@ log_conntrack_usage() {
 # fallback dono isi ko call karte hain, taaki duplicate code na ho. ----
 reload_iwlwifi_module() {
   log "  iwlwifi kernel module reload kar rahe hain..."
+
+  # Module unload se pehle sab holders release karo, warna "busy" fail hone
+  # ka chance badh jaata hai: NetworkManager ka wifi handle aur agar koi
+  # leftover AP_IF interface bachi ho (dono module ko "in use" rakhte hain).
+  nmcli device disconnect "$WIFI_IF" >/dev/null 2>&1 || true
+  iw dev "$AP_IF" del 2>/dev/null || true
   ip link set "$WIFI_IF" down 2>/dev/null || true
   modprobe -r iwlmvm 2>/dev/null || true
-  if ! modprobe -r iwlwifi 2>/dev/null; then
-    log "  WARNING: iwlwifi module unload fail hua (busy ho sakta hai), aage bhi try karenge."
+
+  # BUG FIX: "busy" error aksar transient hota hai - kernel abhi previous
+  # state ka cleanup finish kar raha hota hai. Turant 1 hi try karke give-up
+  # karne ke bajaye thoda retry karo (1s gap, max 5 tries) isse zyada baar
+  # actual module reload safal hoga (sirf interface down/up ke bajaye).
+  local unload_tries=0
+  local unload_ok=false
+  while [ "$unload_tries" -lt 5 ]; do
+    if modprobe -r iwlwifi 2>/dev/null; then
+      unload_ok=true
+      break
+    fi
+    unload_tries=$((unload_tries + 1))
+    sleep 1
+  done
+  if [ "$unload_ok" = false ]; then
+    log "  WARNING: iwlwifi module 5 tries ke baad bhi unload nahi hua (kuch process abhi bhi use kar raha hai) - is baar sirf interface down/up par hi guzara karenge."
   fi
+
   sleep 2
   modprobe iwlwifi 2>/dev/null || log "  WARNING: iwlwifi module reload fail hua."
   sleep 3
