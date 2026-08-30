@@ -40,12 +40,17 @@ DHCP_RANGE="192.168.50.10,192.168.50.50,12h"
 CHECK_INTERVAL=30              # kitne second baad connection check kare (monitor loop)
 CONNECT_RETRY_WAIT=30          # WiFi reconnect fail hone par kitna wait kare retry se pehle
 MAX_CONNECT_RETRIES=0         # 0 = infinite retries jab tak connect na ho jaye
+HEARTBEAT_INTERVAL=180          # kitne second baad heartbeat/client-list LOG print ho (min 180 = 3 min)
+DNSMASQ_LEASE_FILE="/var/lib/misc/hotspot-dnsmasq.leases"   # AP clients ke IP/hostname yahan se milte hain
 # ================================================================
 
 HOSTAPD_PID_FILE="/run/hotspot_hostapd.pid"
 DNSMASQ_PID=""
 DNSMASQ_SERVICE_WAS_ACTIVE=false
 AP_STACK_UP=false
+HEARTBEAT_CYCLES=$(( (HEARTBEAT_INTERVAL + CHECK_INTERVAL - 1) / CHECK_INTERVAL ))   # round up
+[ "$HEARTBEAT_CYCLES" -lt 1 ] && HEARTBEAT_CYCLES=1
+CYCLES_SINCE_HEARTBEAT=0
 
 # ---- Root check ----
 if [ "$EUID" -ne 0 ]; then
@@ -320,6 +325,7 @@ EOF
     --dhcp-range="$DHCP_RANGE" \
     --dhcp-option=6,8.8.8.8,1.1.1.1 \
     --server=8.8.8.8 --server=1.1.1.1 \
+    --dhcp-leasefile="$DNSMASQ_LEASE_FILE" \
     --pid-file=/run/hotspot_dnsmasq.pid &
   DNSMASQ_PID=$!
 
@@ -349,6 +355,41 @@ stop_ap_stack() {
   ip link set "$AP_IF" down 2>/dev/null || true
   iw dev "$AP_IF" del 2>/dev/null || true
   AP_STACK_UP=false
+}
+
+# ---- Connected clients ka count + naam/IP log karo ----
+# Method: 'iw station dump' se AP se actually associated MAC addresses milte
+# hain (authoritative - agar device associated hai to yahan zaroor dikhega).
+# Har MAC ke liye dnsmasq ki lease file se hostname + IP match karte hain
+# (agar device ne DHCP se apna naam bheja ho, warna hostname "?" dikhega).
+log_connected_clients() {
+  if [ "$AP_STACK_UP" = false ]; then
+    return
+  fi
+  local macs
+  macs=$(iw dev "$AP_IF" station dump 2>/dev/null | awk '/^Station/{print $2}')
+  local count=0
+  local details=""
+  local mac ip hostname line
+  if [ -n "$macs" ]; then
+    while IFS= read -r mac; do
+      [ -z "$mac" ] && continue
+      count=$((count + 1))
+      ip="?"
+      hostname="?"
+      if [ -f "$DNSMASQ_LEASE_FILE" ]; then
+        # lease file format: <expiry> <mac> <ip> <hostname> <clientid>
+        line=$(grep -i "$mac" "$DNSMASQ_LEASE_FILE" 2>/dev/null | tail -n1)
+        if [ -n "$line" ]; then
+          ip=$(awk '{print $3}' <<< "$line")
+          hostname=$(awk '{print $4}' <<< "$line")
+          [ -z "$hostname" ] && hostname="?"
+        fi
+      fi
+      details="${details}${details:+, }${mac} (${hostname}, ${ip})"
+    done <<< "$macs"
+  fi
+  log "Connected clients: $count${details:+ -> $details}"
 }
 
 # =========================== FINAL CLEANUP (Ctrl+C / exit) ===========================
@@ -393,6 +434,7 @@ while true; do
     ensure_connected
     start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
     log "Recovery cycle complete -> WiFi: $(is_connected_to_target && echo OK || echo FAIL) (SSID: $(get_current_ssid)), AP_STACK_UP=$AP_STACK_UP"
+    CYCLES_SINCE_HEARTBEAT=0
     continue
   fi
 
@@ -401,7 +443,16 @@ while true; do
     log "Hotspot process down mil raha hai, restart kar rahe hain..."
     stop_ap_stack
     start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
+    CYCLES_SINCE_HEARTBEAT=0
   else
-    log "Heartbeat OK: WiFi='$WIFI_SSID' connected, hostapd alive (pid $(cat "$HOSTAPD_PID_FILE" 2>/dev/null))."
+    # Actual health check har $CHECK_INTERVAL (30s) par hota hai (fast recovery
+    # ke liye zaroori), lekin heartbeat LOG sirf har $HEARTBEAT_INTERVAL sec
+    # (default 3 min) me print hota hai taaki logs spam na ho.
+    CYCLES_SINCE_HEARTBEAT=$((CYCLES_SINCE_HEARTBEAT + 1))
+    if [ "$CYCLES_SINCE_HEARTBEAT" -ge "$HEARTBEAT_CYCLES" ]; then
+      log "Heartbeat OK: WiFi='$WIFI_SSID' connected, hostapd alive (pid $(cat "$HOSTAPD_PID_FILE" 2>/dev/null))."
+      log_connected_clients
+      CYCLES_SINCE_HEARTBEAT=0
+    fi
   fi
 done
