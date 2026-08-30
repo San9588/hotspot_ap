@@ -42,6 +42,9 @@ CONNECT_RETRY_WAIT=30          # WiFi reconnect fail hone par kitna wait kare re
 MAX_CONNECT_RETRIES=0         # 0 = infinite retries jab tak connect na ho jaye
 HEARTBEAT_INTERVAL=180          # kitne second baad heartbeat/client-list LOG print ho (min 180 = 3 min)
 DNSMASQ_LEASE_FILE="/var/lib/misc/hotspot-dnsmasq.leases"   # AP clients ke IP/hostname yahan se milte hain
+NF_CONNTRACK_MAX=131072         # NAT connection-tracking table size (default kernel value ~32k-65k hota hai
+                                 # jo 3+ active devices ke saath bhar jaata hai -> tab tak sab connected/net
+                                 # chalta rehta hai par naye connections track nahi ho pate aur speed girti hai)
 # ================================================================
 
 HOSTAPD_PID_FILE="/run/hotspot_hostapd.pid"
@@ -292,6 +295,25 @@ EOF
   sysctl -w "net.ipv4.conf.${AP_IF}.rp_filter=0" >/dev/null 2>&1 || true
   sysctl -w "net.ipv4.conf.${WIFI_IF}.rp_filter=0" >/dev/null 2>&1 || true
 
+  # ---- Conntrack table size fix (multi-client "connected rehta hai par slow
+  # ho jata hai" issue ka common cause) ----
+  # NAT (MASQUERADE) ke liye kernel har connection ko conntrack table me
+  # track karta hai. Default limit (~32k-65k, RAM ke hisaab se) 2-3 active
+  # devices (multiple tabs/apps/background sync) se kaafi jaldi bhar jaata
+  # hai. Table bharne ke baad naye connections track nahi ho pate -> WiFi
+  # aur hotspot dono "connected" dikhte hain (isliye issue disconnect jaisa
+  # nahi lagta) lekin naye connections slow/stuck ho jaate hain jab tak
+  # purane entries timeout hoke free na ho jayein. Isliye limit badha rahe
+  # hain, aur hashsize bhi max ke hisaab se badhaya (max, hashsize se kam se
+  # kam kuch guna zyada na ho to limit effectively kaam nahi karti).
+  modprobe nf_conntrack 2>/dev/null || true
+  if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
+    echo $((NF_CONNTRACK_MAX / 4)) > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || \
+      log "  WARNING: conntrack hashsize set nahi ho paya (permission/module issue, ignore kar rahe hain)."
+  fi
+  sysctl -w net.netfilter.nf_conntrack_max=$NF_CONNTRACK_MAX >/dev/null 2>&1 || \
+    log "  WARNING: nf_conntrack_max set nahi ho paya (kernel module load nahi hua shayad)."
+
   iptables -t nat -C POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || \
     iptables -t nat -A POSTROUTING -o "$WIFI_IF" -j MASQUERADE
   iptables -C FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null || \
@@ -392,6 +414,25 @@ log_connected_clients() {
   log "Connected clients: $count${details:+ -> $details}"
 }
 
+# ---- Conntrack table usage log karo ----
+# Agar ye percentage heartbeat cycles ke saath dheere-dheere badhta dikhe aur
+# slow-net ke time high (~90%+) ho, to yehi root cause hai (table bhar gaya).
+log_conntrack_usage() {
+  local current max pct
+  current=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)
+  max=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)
+  if [ -z "$current" ] || [ -z "$max" ] || [ "$max" -eq 0 ]; then
+    log "Conntrack usage: read nahi ho paya (nf_conntrack module loaded nahi lag raha)."
+    return
+  fi
+  pct=$(( current * 100 / max ))
+  if [ "$pct" -ge 85 ]; then
+    log "Conntrack usage: $current / $max (${pct}%) -- WARNING: table bharne ke kareeb hai, slowdown isi wajah se ho sakta hai!"
+  else
+    log "Conntrack usage: $current / $max (${pct}%)"
+  fi
+}
+
 # =========================== FINAL CLEANUP (Ctrl+C / exit) ===========================
 final_cleanup() {
   echo ""
@@ -452,6 +493,7 @@ while true; do
     if [ "$CYCLES_SINCE_HEARTBEAT" -ge "$HEARTBEAT_CYCLES" ]; then
       log "Heartbeat OK: WiFi='$WIFI_SSID' connected, hostapd alive (pid $(cat "$HOSTAPD_PID_FILE" 2>/dev/null))."
       log_connected_clients
+      log_conntrack_usage
       CYCLES_SINCE_HEARTBEAT=0
     fi
   fi
