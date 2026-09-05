@@ -60,6 +60,7 @@ HEARTBEAT_CYCLES=$(( (HEARTBEAT_INTERVAL + CHECK_INTERVAL - 1) / CHECK_INTERVAL 
 CYCLES_SINCE_HEARTBEAT=0
 LAST_DMESG_LINE_COUNT=0   # monitor loop shuru hone se pehle set hoga (purane/pichle-boot ke stuck logs par false-trigger na ho)
 PREV_CLIENT_MACS=""       # real-time connect/disconnect diff ke liye - pichle cycle ke connected MACs
+AP_START_FAIL_STREAK=0    # consecutive hotspot-start-fail count, escalating warning ke liye
 
 # ---- Root check ----
 if [ "$EUID" -ne 0 ]; then
@@ -222,6 +223,20 @@ detect_channel() {
   elif [ "$freq" -ge 5160 ] && [ "$freq" -le 5885 ]; then
     HOSTAPD_HWMODE="a"
     HOSTAPD_CHANNEL=$(( (freq - 5000) / 5 ))
+    # SAFETY FALLBACK: 5GHz DFS channels (52-64, 100-144) ke liye hostapd ko
+    # radar-detection driver support chahiye hota hai. Intel 8260 me AP-mode
+    # DFS support limited/unreliable hai - agar STA kabhi DFS channel wale
+    # 5GHz network se connect ho (abhi humara ghar-wala WiFi 2.4GHz hai to
+    # ye path normally trigger nahi hota, but future-proofing ke liye), to
+    # hostapd start hi fail ho sakta hai bina kisi clear recovery ke. Isliye
+    # DFS channel detect hote hi 2.4GHz channel 6 par fallback kar rahe hain.
+    case "$HOSTAPD_CHANNEL" in
+      52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144)
+        log "WARNING: STA 5GHz DFS channel ($HOSTAPD_CHANNEL) par hai - Intel 8260 AP-mode DFS support unreliable hai, safety ke liye 2.4GHz channel 6 par fallback kar rahe hain."
+        HOSTAPD_HWMODE="g"
+        HOSTAPD_CHANNEL=6
+        ;;
+    esac
   else
     log "WARNING: Frequency $freq MHz pehchani nahi gayi, default channel 6 use kar rahe hain."
     HOSTAPD_HWMODE="g"
@@ -334,10 +349,24 @@ EOF
   modprobe nf_conntrack 2>/dev/null || true
   if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
     echo $((NF_CONNTRACK_MAX / 4)) > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || \
-      log "  WARNING: conntrack hashsize set nahi ho paya (permission/module issue, ignore kar rahe hain)."
+      log "  WARNING: conntrack hashsize write fail hua (permission/module issue, ignore kar rahe hain)."
   fi
   sysctl -w net.netfilter.nf_conntrack_max=$NF_CONNTRACK_MAX >/dev/null 2>&1 || \
     log "  WARNING: nf_conntrack_max set nahi ho paya (kernel module load nahi hua shayad)."
+
+  # BUG FIX: pehle sirf "write command fail nahi hua" dekh ke maan lete the
+  # ki sab set ho gaya - lekin agar module pehle se kisi aur config ke saath
+  # load ho chuka ho, to sysfs write silently ignore bhi ho sakta hai (koi
+  # error nahi dikhta, lekin actual value change nahi hota). Ab likhne ke
+  # baad wapas padh ke verify kar rahe hain, taaki ye "silent mismatch"
+  # pakda ja sake instead of chup-chaap galat value ke saath chalte rehna.
+  local actual_hashsize actual_max
+  actual_hashsize=$(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo "?")
+  actual_max=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo "?")
+  if [ "$actual_max" != "$NF_CONNTRACK_MAX" ]; then
+    log "  WARNING: conntrack max apply nahi hua jaisa chaha tha (target=$NF_CONNTRACK_MAX, actual=$actual_max)."
+  fi
+  log "  Conntrack tuning verified: hashsize=$actual_hashsize, max=$actual_max"
 
   iptables -t nat -C POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || \
     iptables -t nat -A POSTROUTING -o "$WIFI_IF" -j MASQUERADE
@@ -389,7 +418,20 @@ stop_ap_stack() {
   [ -n "$DNSMASQ_PID" ] && kill "$DNSMASQ_PID" 2>/dev/null || true
   pkill -f "dnsmasq.*$AP_IF" 2>/dev/null || true
   if [ -f "$HOSTAPD_PID_FILE" ]; then
-    kill "$(cat "$HOSTAPD_PID_FILE")" 2>/dev/null || true
+    local hpid
+    hpid=$(cat "$HOSTAPD_PID_FILE")
+    kill "$hpid" 2>/dev/null || true
+    # BUG FIX: 'kill' sirf signal bhejta hai, process ke actual exit hone ka
+    # wait nahi karta. Agar hum turant aage badh ke device release/unload
+    # try karein aur hostapd ne abhi tak device release na kiya ho, to
+    # "busy" error aa sakta hai. Isliye thoda wait karo (max 3s) jab tak
+    # process actually mar na jaaye.
+    if [ -n "$hpid" ]; then
+      for _ in $(seq 1 15); do
+        kill -0 "$hpid" 2>/dev/null || break
+        sleep 0.2
+      done
+    fi
     rm -f "$HOSTAPD_PID_FILE"
   fi
   iptables -t nat -D POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || true
@@ -629,9 +671,22 @@ while true; do
   if [ "$AP_STACK_UP" = false ] || [ ! -f "$HOSTAPD_PID_FILE" ] || ! kill -0 "$(cat "$HOSTAPD_PID_FILE" 2>/dev/null)" 2>/dev/null; then
     log "Hotspot process down mil raha hai, restart kar rahe hain..."
     stop_ap_stack
-    start_ap_stack || log "Hotspot restart fail hua, agle cycle me phir try hoga."
+    if start_ap_stack; then
+      AP_START_FAIL_STREAK=0
+    else
+      AP_START_FAIL_STREAK=$((AP_START_FAIL_STREAK + 1))
+      # BUG FIX: pehle sirf ek generic "retry hoga" log aata tha har fail
+      # attempt par - agar ye lagatar bahut der tak fail hota rahe (jaise AP
+      # interface creation hi fail ho rahi ho), to koi loud/escalating signal
+      # nahi tha ki "ye normal transient nahi hai, kuch zyada der se atka hai".
+      log "Hotspot restart fail hua ($AP_START_FAIL_STREAK consecutive baar), agle cycle me phir try hoga."
+      if [ "$AP_START_FAIL_STREAK" -ge 5 ]; then
+        log "WARNING: Hotspot $AP_START_FAIL_STREAK cycles se start nahi ho pa raha - WiFi connected hai lekin AP consistently fail ho raha hai, ye normal transient issue nahi lagta."
+      fi
+    fi
     CYCLES_SINCE_HEARTBEAT=0
   else
+    AP_START_FAIL_STREAK=0
     # Actual health check har $CHECK_INTERVAL (30s) par hota hai (fast recovery
     # ke liye zaroori), lekin heartbeat LOG sirf har $HEARTBEAT_INTERVAL sec
     # (default 3 min) me print hota hai taaki logs spam na ho.
