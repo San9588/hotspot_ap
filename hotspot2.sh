@@ -42,9 +42,11 @@ CONNECT_RETRY_WAIT=30          # WiFi reconnect fail hone par kitna wait kare re
 MAX_CONNECT_RETRIES=0         # 0 = infinite retries jab tak connect na ho jaye
 HEARTBEAT_INTERVAL=180          # kitne second baad heartbeat/client-list LOG print ho (min 180 = 3 min)
 DNSMASQ_LEASE_FILE="/var/lib/misc/hotspot-dnsmasq.leases"   # AP clients ke IP/hostname yahan se milte hain
-NF_CONNTRACK_MAX=131072         # NAT connection-tracking table size (default kernel value ~32k-65k hota hai
-                                 # jo 3+ active devices ke saath bhar jaata hai -> tab tak sab connected/net
-                                 # chalta rehta hai par naye connections track nahi ho pate aur speed girti hai)
+NF_CONNTRACK_MAX=262144         # NAT connection-tracking table size - bumped for extra headroom.
+                                 # Note: actual observed peak usage so far has been <1% (~331/131072) -
+                                 # conntrack table filling was NOT the actual cause of any real issue seen
+                                 # yet, this is just cheap future-proofing insurance, not a fix for
+                                 # something observed.
 IWLWIFI_AUTO_RECOVER=true       # iwlwifi driver ki known "queue stuck" bug detect hone par khud driver
                                  # reload karke fix kare (poore system reboot jaisa effect, bina reboot ke)
 CONNECT_FAIL_RELOAD_THRESHOLD=1 # itni fail ke baad hi driver module reload try karo (1 = pehli fail par turant,
@@ -103,6 +105,23 @@ unmanaged-devices=interface-name:$AP_IF
 EOF
 nmcli general reload 2>/dev/null || systemctl reload NetworkManager 2>/dev/null || true
 sleep 1
+
+# ---- iwlwifi driver-level tuning options ----
+# bt_coex_active=0: Bluetooth-coexistence logic band karo - agar BT use hi
+#   nahi hota to ye sirf WiFi radio ko preemptively throttle karta rehta hai
+#   BT hardware present hone ki wajah se (chahe BT idle ho).
+# swcrypto=1: software crypto use karo (kuch Intel firmware crypto paths me
+#   known instability hai - given hum already iwlwifi queue-stuck bug dekh
+#   chuke hain, ye ek reasonable additional stability attempt hai).
+# power_save=0: driver-level par bhi confirm karo (NetworkManager wala
+#   wifi.powersave=2 upar already set hai, ye ek defense-in-depth layer hai).
+IWLWIFI_CONF_FILE="/etc/modprobe.d/iwlwifi-tuning.conf"
+IWLWIFI_CONF_CONTENT="options iwlwifi bt_coex_active=0 swcrypto=1 power_save=0"
+IWLWIFI_CONF_CHANGED=false
+if [ "$(cat "$IWLWIFI_CONF_FILE" 2>/dev/null)" != "$IWLWIFI_CONF_CONTENT" ]; then
+  echo "$IWLWIFI_CONF_CONTENT" > "$IWLWIFI_CONF_FILE"
+  IWLWIFI_CONF_CHANGED=true
+fi
 
 # =========================== WIFI (STA) FUNCTIONS ===========================
 get_current_ssid() {
@@ -368,8 +387,46 @@ EOF
   fi
   log "  Conntrack tuning verified: hashsize=$actual_hashsize, max=$actual_max"
 
+  # nf_conntrack_tcp_be_liberal: NAT'd WiFi links me packet reordering/
+  # asymmetric timing ke wajah se kabhi-kabhi valid packets "out of window"
+  # dikh sakte hain aur conntrack unhe drop kar deta hai - liberal mode
+  # inhe tolerate karta hai (standard NAT-router tuning).
+  sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
+  # Dead/half-closed connections ko jaldi free karo taaki table me jagah bani rahe.
+  sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=30 >/dev/null 2>&1 || true
+  sysctl -w net.netfilter.nf_conntrack_tcp_timeout_close_wait=15 >/dev/null 2>&1 || true
+
+  # ---- TCP buffer + congestion control tuning (multi-client throughput) ----
+  # Default Linux TCP buffers chhote hote hain (especially upload) - variable-
+  # latency WiFi links par ye congestion/slow-start issues create karte hain
+  # jab multiple devices ek saath data khinch rahe hon.
+  sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || true
+  sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216" >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.tcp_wmem="4096 65536 16777216" >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
+  # BBR congestion control - CUBIC (default) se better handle karta hai
+  # fluctuating/variable WiFi latency ko. Module load hona zaroori hai,
+  # nahi to silently CUBIC par hi rahega - isliye verify karke log karo.
+  modprobe tcp_bbr 2>/dev/null || true
+  sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+  local actual_cc
+  actual_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+  if [ "$actual_cc" != "bbr" ]; then
+    log "  WARNING: BBR enable nahi ho paya (tcp_bbr module available nahi shayad) - abhi '$actual_cc' use ho raha hai."
+  else
+    log "  TCP congestion control: bbr (verified)."
+  fi
+
   iptables -t nat -C POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || \
     iptables -t nat -A POSTROUTING -o "$WIFI_IF" -j MASQUERADE
+  # Per-IP connection limit - defensive safety net taaki koi ek device
+  # (galti se ya kisi buggy app ki wajah se) conntrack table ka bada hissa
+  # akela na khaa jaaye. 500 normal use me kabhi nahi lagta (heavy multitasking
+  # phone bhi typically <150 concurrent connections use karta hai).
+  iptables -C FORWARD -i "$AP_IF" -o "$WIFI_IF" -m state --state NEW -m connlimit --connlimit-above 500 --connlimit-mask 32 -j DROP 2>/dev/null || \
+    iptables -A FORWARD -i "$AP_IF" -o "$WIFI_IF" -m state --state NEW -m connlimit --connlimit-above 500 --connlimit-mask 32 -j DROP
   iptables -C FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null || \
     iptables -A FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT
   iptables -C FORWARD -i "$WIFI_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
@@ -399,8 +456,12 @@ EOF
 
   dnsmasq --interface="$AP_IF" --bind-interfaces \
     --dhcp-range="$DHCP_RANGE" \
-    --dhcp-option=6,8.8.8.8,1.1.1.1 \
-    --server=8.8.8.8 --server=1.1.1.1 \
+    --dhcp-option=6,8.8.8.8,1.1.1.1,9.9.9.9 \
+    --server=8.8.8.8 --server=1.1.1.1 --server=9.9.9.9 \
+    --all-servers \
+    --cache-size=1000 \
+    --neg-ttl=60 \
+    --local-ttl=10 \
     --dhcp-leasefile="$DNSMASQ_LEASE_FILE" \
     --pid-file=/run/hotspot_dnsmasq.pid &
   DNSMASQ_PID=$!
@@ -435,6 +496,7 @@ stop_ap_stack() {
     rm -f "$HOSTAPD_PID_FILE"
   fi
   iptables -t nat -D POSTROUTING -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || true
+  iptables -D FORWARD -i "$AP_IF" -o "$WIFI_IF" -m state --state NEW -m connlimit --connlimit-above 500 --connlimit-mask 32 -j DROP 2>/dev/null || true
   iptables -D FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null || true
   iptables -D FORWARD -i "$WIFI_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
   iptables -D INPUT -i "$AP_IF" -p udp --dport 67:68 -j ACCEPT 2>/dev/null || true
@@ -637,6 +699,11 @@ log "Card AP+STA concurrent mode support check kar rahe hain..."
 PHY=$(iw dev "$WIFI_IF" info | awk '/wiphy/{print $2}')
 if ! iw phy "phy$PHY" info | grep -A5 "valid interface combinations" | grep -qi "AP"; then
   log "WARNING: Ye card shayad AP + managed mode ek saath support nahi karta."
+fi
+
+if [ "$IWLWIFI_CONF_CHANGED" = true ]; then
+  log "iwlwifi tuning options naye set hue hain (bt_coex_active=0, swcrypto=1, power_save=0) - apply karne ke liye ek-baar module reload kar rahe hain (agla run se ye already-applied hoga)..."
+  reload_iwlwifi_module
 fi
 
 ensure_connected
