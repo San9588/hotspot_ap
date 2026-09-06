@@ -32,7 +32,7 @@ set -um
 # aur restart.txt bhi galat jagah check hoti hai). Ab script ki apni
 # location se resolve kar rahe hain - chahe kahin se bhi chalao, hamesha
 # sahi rahega (bashart hotspot2.sh isi folder me ho jaha watchdog script hai).
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SCRIPT_DIR="$HOME/hotspot"
 SCRIPT_PATH="$SCRIPT_DIR/hotspot2.sh"     # <-- agar hotspot2.sh kisi alag folder me ho to yahan full path daalo
 RESTART_FLAG="$SCRIPT_DIR/restart.txt"    # <-- isi file me "yes" likh ke restart trigger karo
 CHECK_INTERVAL=30
