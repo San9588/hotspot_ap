@@ -20,11 +20,21 @@
 # down nahi hota) - to SSH session tootne ka koi risk nahi is command ke liye.
 # Watchdog agle 30s poll me flag dekh ke khud sab sambhal lega.
 
-set -u
+set -um
+# 'm' (monitor mode / job control) zaroori hai taaki background me start kiya
+# gaya hotspot2.sh apne khud ke process group me chale - isse hum poore group
+# ko signal bhej sakte hain (neeche dekho), bilkul terminal Ctrl+C jaisa.
 
 # =========================== CONFIG ===========================
-SCRIPT_PATH="$PWD/hotspot2.sh"     # <-- apne hotspot2.sh ka sahi path daalo
-RESTART_FLAG="$PWD/restart.txt"    # <-- isi file me "yes" likh ke restart trigger karo
+# BUG FIX: $HOME/$PWD dono fragile hain - $PWD us waqt ke current directory
+# par depend karta hai jaha se command chalao (agar kisi aur folder se
+# chalaya to galat path resolve hoga - silently crash-loop chalta rehta hai
+# aur restart.txt bhi galat jagah check hoti hai). Ab script ki apni
+# location se resolve kar rahe hain - chahe kahin se bhi chalao, hamesha
+# sahi rahega (bashart hotspot2.sh isi folder me ho jaha watchdog script hai).
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/hotspot2.sh"     # <-- agar hotspot2.sh kisi alag folder me ho to yahan full path daalo
+RESTART_FLAG="$SCRIPT_DIR/restart.txt"    # <-- isi file me "yes" likh ke restart trigger karo
 CHECK_INTERVAL=30
 # ================================================================
 
@@ -32,6 +42,17 @@ if [ "$EUID" -ne 0 ]; then
   echo "Ise sudo se chalao: sudo bash hotspot_watchdog.sh"
   exit 1
 fi
+
+# BUG FIX: pehle agar SCRIPT_PATH galat/missing hota to silently har cycle
+# fail-restart loop chalta rehta tha bina clear indication ke. Ab startup
+# par hi turant check karo, aur clear fatal error do agar file na mile.
+if [ ! -f "$SCRIPT_PATH" ]; then
+  echo "FATAL: hotspot2.sh yahan nahi mila: $SCRIPT_PATH"
+  echo "  SCRIPT_PATH variable ko sahi path se update karo (top of this file)."
+  exit 1
+fi
+echo "[watchdog] SCRIPT_PATH=$SCRIPT_PATH"
+echo "[watchdog] RESTART_FLAG=$RESTART_FLAG"
 
 CHILD_PID=""
 
@@ -50,10 +71,26 @@ start_hotspot() {
 stop_hotspot() {
   if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
     log "hotspot2.sh (PID $CHILD_PID) ko SIGINT bhej rahe hain (Ctrl+C jaisa)..."
-    kill -INT "$CHILD_PID" 2>/dev/null || true
+    # BUG FIX: sirf $CHILD_PID ko signal bhejne se agar hotspot2.sh us waqt
+    # kisi lambi child command (jaise 'sleep 30' retry-wait, ya
+    # 'reload_iwlwifi_module' ke andar ke sleeps) ke beech me thi, to wo
+    # child command signal na milne ki wajah se apna poora time chalti
+    # rehti thi - trap sirf tabhi fire hota jab wo khatam ho (30s-1min+ ka
+    # delay). Poore PROCESS GROUP ko signal bhejo (negative PID) - isse
+    # currently-running child bhi turant marta hai, bilkul terminal Ctrl+C
+    # jaisa, aur trap turant fire hota hai.
+    kill -INT -- "-$CHILD_PID" 2>/dev/null || kill -INT "$CHILD_PID" 2>/dev/null || true
     log "  Poora exit hone ka wait kar rahe hain (cleanup complete hone tak)..."
+    local waited=0
     while kill -0 "$CHILD_PID" 2>/dev/null; do
       sleep 1
+      waited=$((waited + 1))
+      if [ "$waited" -ge 60 ]; then
+        log "  WARNING: 60 sec ke baad bhi exit nahi hua - force-kill (SIGKILL) kar rahe hain (last resort)."
+        kill -KILL -- "-$CHILD_PID" 2>/dev/null || kill -KILL "$CHILD_PID" 2>/dev/null || true
+        sleep 2
+        break
+      fi
     done
     log "  hotspot2.sh cleanly exit ho gaya."
   fi
